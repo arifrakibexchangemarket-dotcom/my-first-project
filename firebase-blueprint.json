@@ -1,0 +1,309 @@
+{
+  "entities": {
+    "CommunityConfig": {
+      "title": "CommunityConfig",
+      "description": "Global singleton configuration for the single private community.",
+      "type": "object",
+      "properties": {
+        "communityId": {
+          "type": "string",
+          "description": "Fixed backend-enforced community identifier (primary_private_community)."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the private community (2-60 chars)."
+        },
+        "description": {
+          "type": "string",
+          "description": "Community description (0-400 chars)."
+        },
+        "rules": {
+          "type": "string",
+          "description": "Community guidelines text (0-2000 chars)."
+        },
+        "registrationOpen": {
+          "type": "boolean",
+          "description": "Whether new member applications are accepted."
+        },
+        "maxGroupMembers": {
+          "type": "integer",
+          "description": "Maximum allowed members per group (2-1024)."
+        },
+        "maxUploadSizeMb": {
+          "type": "integer",
+          "description": "Maximum file upload size in MB (1-100)."
+        },
+        "maintenanceMode": {
+          "type": "boolean",
+          "description": "When true, only the Super Admin can access the community."
+        },
+        "superAdminUid": {
+          "type": "string",
+          "description": "UID of the single initialized Super Admin account."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "communityId",
+        "name",
+        "description",
+        "rules",
+        "registrationOpen",
+        "maxGroupMembers",
+        "maxUploadSizeMb",
+        "maintenanceMode",
+        "superAdminUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UsernameClaim": {
+      "title": "UsernameClaim",
+      "description": "Atomic case-insensitive unique username reservation keyed by usernameLower.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owning Firebase Auth UID."
+        },
+        "communityId": {
+          "type": "string",
+          "description": "Fixed community identifier (primary_private_community)."
+        },
+        "username": {
+          "type": "string",
+          "description": "Display casing of the registered username (3-24 chars)."
+        },
+        "usernameLower": {
+          "type": "string",
+          "description": "Normalized lowercase username matching document ID."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "uid",
+        "communityId",
+        "username",
+        "usernameLower",
+        "createdAt"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Community member profile (PII-free; email isolated under /users/{userId}/private/account).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching document ID."
+        },
+        "communityId": {
+          "type": "string",
+          "description": "Fixed community identifier (primary_private_community)."
+        },
+        "username": {
+          "type": "string",
+          "description": "Unique username (3-24 chars, letters/numbers/underscores)."
+        },
+        "usernameLower": {
+          "type": "string",
+          "description": "Lowercase normalized unique username."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Member display name (2-60 chars)."
+        },
+        "bio": {
+          "type": "string",
+          "description": "Optional member about/bio text (0-160 chars)."
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional profile photo URL (<= 500 chars)."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["MEMBER", "SUPER_ADMIN"],
+          "description": "Strict two-value role. Exactly one SUPER_ADMIN is allowed."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "REJECTED", "SUSPENDED", "BANNED"],
+          "description": "Approval and access status controlled strictly by Super Admin."
+        },
+        "statusReason": {
+          "type": "string",
+          "description": "Optional moderation note from the Super Admin (<= 240 chars)."
+        },
+        "online": {
+          "type": "boolean",
+          "description": "Online presence flag (no 'is' prefix for Firestore CustomClassMapper safety)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable registration timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp via FieldValue.serverTimestamp()."
+        },
+        "reviewedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when Super Admin last updated member status."
+        },
+        "reviewedByUid": {
+          "type": "string",
+          "description": "UID of the Super Admin who reviewed this member."
+        }
+      },
+      "required": [
+        "uid",
+        "communityId",
+        "username",
+        "usernameLower",
+        "displayName",
+        "bio",
+        "role",
+        "status",
+        "online",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PrivateAccountInfo": {
+      "title": "PrivateAccountInfo",
+      "description": "Isolated PII subcollection document containing verified email and provider metadata.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "email": {
+          "type": "string",
+          "description": "Verified account email address."
+        },
+        "authProvider": {
+          "type": "string",
+          "description": "Identity provider identifier (e.g. google.com)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable creation timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last login/update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "authProvider",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminActivityLog": {
+      "title": "AdminActivityLog",
+      "description": "Immutable audit record of every sensitive Super Admin moderation action.",
+      "type": "object",
+      "properties": {
+        "communityId": {
+          "type": "string",
+          "description": "Fixed community identifier (primary_private_community)."
+        },
+        "actorUid": {
+          "type": "string",
+          "description": "Super Admin UID performing the action."
+        },
+        "actionType": {
+          "type": "string",
+          "enum": [
+            "INIT_SUPER_ADMIN",
+            "APPROVE_MEMBER",
+            "REJECT_MEMBER",
+            "SUSPEND_MEMBER",
+            "REACTIVATE_MEMBER",
+            "BAN_MEMBER",
+            "UNBAN_MEMBER",
+            "REMOVE_MEMBER",
+            "UPDATE_COMMUNITY_CONFIG"
+          ],
+          "description": "Type of privileged Super Admin action."
+        },
+        "targetUid": {
+          "type": "string",
+          "description": "Affected user UID or config doc ID."
+        },
+        "targetUsername": {
+          "type": "string",
+          "description": "Target username at the time of action."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Optional moderation note (<= 240 chars)."
+        },
+        "result": {
+          "type": "string",
+          "enum": ["SUCCESS", "FAILED"],
+          "description": "Outcome of the administrative action."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "communityId",
+        "actorUid",
+        "actionType",
+        "targetUid",
+        "targetUsername",
+        "result",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/community_config/{configId}": {
+      "schema": { "$ref": "#/entities/CommunityConfig" },
+      "description": "Singleton community configuration document (configId = 'primary')."
+    },
+    "/username_registry/{usernameLower}": {
+      "schema": { "$ref": "#/entities/UsernameClaim" },
+      "description": "Atomic unique case-insensitive username registry."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Community member profiles keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/PrivateAccountInfo" },
+      "description": "PII-isolated private account metadata (docId = 'account')."
+    },
+    "/admin_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminActivityLog" },
+      "description": "Immutable audit log accessible exclusively to the single Super Admin."
+    }
+  }
+}

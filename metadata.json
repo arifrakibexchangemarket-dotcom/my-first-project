@@ -1,0 +1,6 @@
+{
+  "name": "Private Community",
+  "description": "An invite-only, Super Admin moderated private messaging and social network Android app with end-to-end privacy, real-time chats, groups, status, and calling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

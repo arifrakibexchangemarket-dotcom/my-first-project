@@ -1,0 +1,724 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // PILLAR 0: GLOBAL DEFAULT-DENY SAFETY NET
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // CONSTANTS & PRIMITIVE HELPERS
+    // =========================================================================
+    function communityId() {
+      return 'primary_private_community';
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null && request.auth.uid.size() > 0;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUsernameKey(key) {
+      return key is string && key.size() >= 3 && key.size() <= 24 && key.matches('^[a-z0-9_]+$');
+    }
+
+    function isReservedUsername(key) {
+      return key in [
+        'admin', 'administrator', 'superadmin', 'super_admin',
+        'owner', 'founder', 'moderator', 'mod', 'system',
+        'support', 'official', 'security', 'root', 'staff',
+        'community', 'privatecommunity', 'private_community'
+      ] || key.matches('^super_?admin.*$');
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // SINGLE SUPER ADMIN AUTHORIZATION
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        (
+          'email' in request.auth.token &&
+          'email_verified' in request.auth.token &&
+          request.auth.token.email == 'arifrakibexchangemarket@gmail.com' &&
+          request.auth.token.email_verified == true
+        ) ||
+        (
+          'superAdmin' in request.auth.token &&
+          'role' in request.auth.token &&
+          request.auth.token.superAdmin == true &&
+          request.auth.token.role == 'SUPER_ADMIN'
+        )
+      );
+    }
+
+    // Only approved members (or the single Super Admin) may access directory, chats, groups, reports.
+    function isApprovedMember() {
+      return isSignedIn() && (
+        isSuperAdmin() ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'APPROVED'
+        )
+      );
+    }
+
+    // Allows member registration before primary config is initialized or while registrationOpen == true.
+    function isRegistrationOpen() {
+      return !exists(/databases/$(database)/documents/community_config/primary) ||
+             get(/databases/$(database)/documents/community_config/primary).data.registrationOpen == true;
+    }
+
+    function parentChat(chatId) {
+      return get(/databases/$(database)/documents/chats/$(chatId)).data;
+    }
+
+    // Enforces mutual block protection in 1-to-1 direct chats.
+    function isDirectChatBlocked(chatData) {
+      return chatData.type == 'DIRECT' &&
+             chatData.participantUids.size() == 2 && (
+               (chatData.participantUids[0] == request.auth.uid && (
+                 exists(/databases/$(database)/documents/users/$(chatData.participantUids[1])/blocked/$(request.auth.uid)) ||
+                 exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(chatData.participantUids[1]))
+               )) ||
+               (chatData.participantUids[1] == request.auth.uid && (
+                 exists(/databases/$(database)/documents/users/$(chatData.participantUids[0])/blocked/$(request.auth.uid)) ||
+                 exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocked/$(chatData.participantUids[0]))
+               ))
+             );
+    }
+
+    // =========================================================================
+    // ENTITY VALIDATION BLUEPRINTS
+    // =========================================================================
+    function isValidCommunityConfig(data) {
+      return data.keys().hasAll([
+               'communityId', 'name', 'description', 'rules',
+               'registrationOpen', 'maxGroupMembers', 'maxUploadSizeMb',
+               'maintenanceMode', 'superAdminUid', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'communityId', 'name', 'description', 'rules',
+               'registrationOpen', 'maxGroupMembers', 'maxUploadSizeMb',
+               'maintenanceMode', 'superAdminUid', 'createdAt', 'updatedAt'
+             ]) &&
+             data.communityId == communityId() &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 60 &&
+             data.description is string && data.description.size() <= 400 &&
+             data.rules is string && data.rules.size() <= 2000 &&
+             data.registrationOpen is bool &&
+             data.maxGroupMembers is int && data.maxGroupMembers >= 2 && data.maxGroupMembers <= 1024 &&
+             data.maxUploadSizeMb is int && data.maxUploadSizeMb >= 1 && data.maxUploadSizeMb <= 100 &&
+             data.maintenanceMode is bool &&
+             data.superAdminUid is string && data.superAdminUid.size() >= 1 && data.superAdminUid.size() <= 128 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUsernameClaim(data, key) {
+      return data.keys().hasAll(['uid', 'communityId', 'username', 'usernameLower', 'createdAt']) &&
+             data.keys().hasOnly(['uid', 'communityId', 'username', 'usernameLower', 'createdAt']) &&
+             data.uid == request.auth.uid &&
+             data.communityId == communityId() &&
+             data.username is string && data.username.size() >= 3 && data.username.size() <= 24 &&
+             data.username.matches('^[a-zA-Z0-9_]+$') &&
+             data.usernameLower == key &&
+             data.username.lower() == key &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+               'uid', 'communityId', 'username', 'usernameLower',
+               'displayName', 'bio', 'role', 'status', 'online',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'uid', 'communityId', 'username', 'usernameLower',
+               'displayName', 'bio', 'photoUrl', 'role', 'status',
+               'statusReason', 'online', 'lastSeenAt', 'createdAt', 'updatedAt',
+               'reviewedAt', 'reviewedByUid'
+             ]) &&
+             data.uid == userId &&
+             data.communityId == communityId() &&
+             data.username is string && data.username.size() >= 3 && data.username.size() <= 24 &&
+             data.username.matches('^[a-zA-Z0-9_]+$') &&
+             isValidUsernameKey(data.usernameLower) &&
+             data.username.lower() == data.usernameLower &&
+             data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60 &&
+             data.bio is string && data.bio.size() <= 160 &&
+             (!('photoUrl' in data) || data.photoUrl == null || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             data.role in ['MEMBER', 'SUPER_ADMIN'] &&
+             data.status in ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED', 'BANNED'] &&
+             (!('statusReason' in data) || data.statusReason == null || (data.statusReason is string && data.statusReason.size() <= 240)) &&
+             data.online is bool &&
+             (!('lastSeenAt' in data) || data.lastSeenAt == null || isValidTimestamp(data.lastSeenAt)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt) &&
+             (!('reviewedAt' in data) || data.reviewedAt == null || isValidTimestamp(data.reviewedAt)) &&
+             (!('reviewedByUid' in data) || data.reviewedByUid == null || (data.reviewedByUid is string && data.reviewedByUid.size() <= 128));
+    }
+
+    function isValidPrivateAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'authProvider', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['uid', 'email', 'authProvider', 'createdAt', 'updatedAt']) &&
+             data.uid == userId &&
+             data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+             data.authProvider is string && data.authProvider.size() >= 2 && data.authProvider.size() <= 64 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidBlockRecord(data, blockedUid) {
+      return data.keys().hasAll(['blockedUid', 'blockedUsername', 'blockedDisplayName', 'createdAt']) &&
+             data.keys().hasOnly(['blockedUid', 'blockedUsername', 'blockedDisplayName', 'createdAt']) &&
+             data.blockedUid == blockedUid &&
+             data.blockedUsername is string && data.blockedUsername.size() >= 1 && data.blockedUsername.size() <= 30 &&
+             data.blockedDisplayName is string && data.blockedDisplayName.size() >= 1 && data.blockedDisplayName.size() <= 60 &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidFcmToken(data) {
+      return data.keys().hasAll(['token', 'platform', 'updatedAt']) &&
+             data.keys().hasOnly(['token', 'platform', 'updatedAt']) &&
+             data.token is string && data.token.size() >= 16 && data.token.size() <= 512 &&
+             data.platform == 'android' &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAdminLog(data) {
+      return data.keys().hasAll([
+               'communityId', 'actorUid', 'actionType',
+               'targetUid', 'targetUsername', 'result', 'createdAt'
+             ]) &&
+             data.keys().hasOnly([
+               'communityId', 'actorUid', 'actionType',
+               'targetUid', 'targetUsername', 'reason', 'result', 'createdAt'
+             ]) &&
+             data.communityId == communityId() &&
+             data.actorUid == request.auth.uid &&
+             data.actionType in [
+               'INIT_SUPER_ADMIN',
+               'APPROVE_MEMBER',
+               'REJECT_MEMBER',
+               'SUSPEND_MEMBER',
+               'REACTIVATE_MEMBER',
+               'BAN_MEMBER',
+               'UNBAN_MEMBER',
+               'REMOVE_MEMBER',
+               'RESOLVE_REPORT',
+               'UPDATE_COMMUNITY_CONFIG'
+             ] &&
+             data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128 &&
+             data.targetUsername is string && data.targetUsername.size() >= 1 && data.targetUsername.size() <= 60 &&
+             (!('reason' in data) || data.reason == null || (data.reason is string && data.reason.size() <= 240)) &&
+             data.result in ['SUCCESS', 'FAILED'] &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidChat(data) {
+      return data.keys().hasAll([
+               'communityId', 'type', 'participantUids', 'participantInfo',
+               'unreadCounts', 'pinnedByUids', 'archivedByUids',
+               'createdByUid', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'communityId', 'type', 'groupName', 'groupDescription', 'groupAdminUid',
+               'participantUids', 'participantInfo',
+               'lastMessageText', 'lastMessageSenderUid', 'lastMessageSenderName',
+               'lastMessageAt', 'lastMessageType',
+               'unreadCounts', 'pinnedByUids', 'archivedByUids',
+               'createdByUid', 'createdAt', 'updatedAt'
+             ]) &&
+             data.communityId == communityId() &&
+             data.type in ['DIRECT', 'GROUP'] &&
+             data.participantUids is list &&
+             data.participantUids.size() >= 1 && data.participantUids.size() <= 256 &&
+             data.participantInfo is map &&
+             data.unreadCounts is map &&
+             data.pinnedByUids is list &&
+             data.archivedByUids is list &&
+             data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+             (!('groupName' in data) || data.groupName == null || (data.groupName is string && data.groupName.size() >= 2 && data.groupName.size() <= 60)) &&
+             (!('groupDescription' in data) || data.groupDescription == null || (data.groupDescription is string && data.groupDescription.size() <= 240)) &&
+             (!('groupAdminUid' in data) || data.groupAdminUid == null || (data.groupAdminUid is string && data.groupAdminUid.size() <= 128)) &&
+             (!('lastMessageText' in data) || data.lastMessageText == null || (data.lastMessageText is string && data.lastMessageText.size() <= 500)) &&
+             (!('lastMessageSenderUid' in data) || data.lastMessageSenderUid == null || (data.lastMessageSenderUid is string && data.lastMessageSenderUid.size() <= 128)) &&
+             (!('lastMessageSenderName' in data) || data.lastMessageSenderName == null || (data.lastMessageSenderName is string && data.lastMessageSenderName.size() <= 60)) &&
+             (!('lastMessageType' in data) || data.lastMessageType == null || data.lastMessageType in ['TEXT', 'IMAGE', 'VIDEO', 'FILE']) &&
+             (!('lastMessageAt' in data) || data.lastMessageAt == null || isValidTimestamp(data.lastMessageAt)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMessage(data, chatId) {
+      return data.keys().hasAll([
+               'chatId', 'communityId', 'senderUid', 'senderUsername', 'senderDisplayName',
+               'type', 'text', 'edited', 'deletedForEveryone',
+               'deliveredToUids', 'readByUids', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'chatId', 'communityId', 'senderUid', 'senderUsername', 'senderDisplayName',
+               'type', 'text',
+               'replyToMessageId', 'replyToSenderName', 'replyToPreview',
+               'forwarded', 'edited', 'editedAt', 'deletedForEveryone',
+               'deliveredToUids', 'readByUids',
+               'attachmentName', 'attachmentMime', 'attachmentSizeBytes', 'attachmentUrl',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.chatId == chatId &&
+             data.communityId == communityId() &&
+             data.senderUid is string && data.senderUid.size() >= 1 && data.senderUid.size() <= 128 &&
+             data.senderUsername is string && data.senderUsername.size() >= 1 && data.senderUsername.size() <= 30 &&
+             data.senderDisplayName is string && data.senderDisplayName.size() >= 1 && data.senderDisplayName.size() <= 60 &&
+             data.type in ['TEXT', 'IMAGE', 'VIDEO', 'FILE'] &&
+             data.text is string && data.text.size() <= 4000 &&
+             (!('replyToMessageId' in data) || data.replyToMessageId == null || (data.replyToMessageId is string && data.replyToMessageId.size() <= 128)) &&
+             (!('replyToSenderName' in data) || data.replyToSenderName == null || (data.replyToSenderName is string && data.replyToSenderName.size() <= 60)) &&
+             (!('replyToPreview' in data) || data.replyToPreview == null || (data.replyToPreview is string && data.replyToPreview.size() <= 200)) &&
+             (!('forwarded' in data) || data.forwarded is bool) &&
+             data.edited is bool &&
+             (!('editedAt' in data) || data.editedAt == null || isValidTimestamp(data.editedAt)) &&
+             data.deletedForEveryone is bool &&
+             data.deliveredToUids is list &&
+             data.readByUids is list &&
+             (!('attachmentName' in data) || data.attachmentName == null || (data.attachmentName is string && data.attachmentName.size() <= 200)) &&
+             (!('attachmentMime' in data) || data.attachmentMime == null || (data.attachmentMime is string && data.attachmentMime.size() <= 100)) &&
+             (!('attachmentSizeBytes' in data) || data.attachmentSizeBytes == null || (data.attachmentSizeBytes is int && data.attachmentSizeBytes >= 0)) &&
+             (!('attachmentUrl' in data) || data.attachmentUrl == null || (data.attachmentUrl is string && data.attachmentUrl.size() <= 1000 && data.attachmentUrl.matches('^https://.*$'))) &&
+             (data.type == 'TEXT' || data.deletedForEveryone == true || ('attachmentUrl' in data && data.attachmentUrl != null)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidTyping(data, typingUid) {
+      return data.keys().hasAll(['uid', 'displayName', 'isTyping', 'updatedAt']) &&
+             data.keys().hasOnly(['uid', 'displayName', 'isTyping', 'updatedAt']) &&
+             data.uid == typingUid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+             data.isTyping is bool &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll([
+               'communityId', 'reporterUid', 'reporterUsername',
+               'targetUid', 'targetUsername', 'reason', 'status',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'communityId', 'reporterUid', 'reporterUsername',
+               'targetUid', 'targetUsername', 'chatId', 'messageId',
+               'reason', 'status', 'resolutionNote',
+               'reviewedByUid', 'reviewedAt', 'createdAt', 'updatedAt'
+             ]) &&
+             data.communityId == communityId() &&
+             data.reporterUid is string && data.reporterUid.size() >= 1 && data.reporterUid.size() <= 128 &&
+             data.reporterUsername is string && data.reporterUsername.size() >= 1 && data.reporterUsername.size() <= 30 &&
+             data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128 &&
+             data.targetUsername is string && data.targetUsername.size() >= 1 && data.targetUsername.size() <= 30 &&
+             (!('chatId' in data) || data.chatId == null || (data.chatId is string && data.chatId.size() <= 128)) &&
+             (!('messageId' in data) || data.messageId == null || (data.messageId is string && data.messageId.size() <= 128)) &&
+             data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 400 &&
+             data.status in ['OPEN', 'RESOLVED', 'DISMISSED'] &&
+             (!('resolutionNote' in data) || data.resolutionNote == null || (data.resolutionNote is string && data.resolutionNote.size() <= 240)) &&
+             (!('reviewedByUid' in data) || data.reviewedByUid == null || (data.reviewedByUid is string && data.reviewedByUid.size() <= 128)) &&
+             (!('reviewedAt' in data) || data.reviewedAt == null || isValidTimestamp(data.reviewedAt)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // =========================================================================
+    // 1. COMMUNITY CONFIG (Singleton: 'primary')
+    // =========================================================================
+    match /community_config/{configId} {
+      allow get: if isSignedIn() && configId == 'primary';
+      allow list: if false;
+
+      allow create: if isSuperAdmin() &&
+                       configId == 'primary' &&
+                       isValidCommunityConfig(incoming()) &&
+                       incoming().superAdminUid == request.auth.uid;
+
+      allow update: if isSuperAdmin() &&
+                       configId == 'primary' &&
+                       isValidCommunityConfig(incoming()) &&
+                       incoming().communityId == existing().communityId &&
+                       incoming().superAdminUid == existing().superAdminUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'description', 'rules',
+                         'registrationOpen', 'maxGroupMembers',
+                         'maxUploadSizeMb', 'maintenanceMode', 'updatedAt'
+                       ]);
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 2. UNIQUE USERNAME REGISTRY (Atomic with /users/{uid})
+    // =========================================================================
+    match /username_registry/{usernameLower} {
+      allow get: if isSignedIn() && isValidUsernameKey(usernameLower);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidUsernameKey(usernameLower) &&
+                       isValidUsernameClaim(incoming(), usernameLower) &&
+                       (isSuperAdmin() || (!isReservedUsername(usernameLower) && isRegistrationOpen())) &&
+                       existsAfter(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if false;
+
+      allow delete: if isValidUsernameKey(usernameLower) && (
+                       isSuperAdmin() ||
+                       (isSignedIn() && existing().uid == request.auth.uid)
+                     );
+    }
+
+    // =========================================================================
+    // 3. USER PROFILES (Approved Directory + Single Super Admin Enforcement)
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (
+                    request.auth.uid == userId ||
+                    isSuperAdmin() ||
+                    (isApprovedMember() && existing().status == 'APPROVED')
+                  );
+
+      // Super Admin lists all statuses; approved members may only query status == 'APPROVED'.
+      allow list: if isSuperAdmin() || (isApprovedMember() && resource.data.status == 'APPROVED');
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       isValidUserProfile(incoming(), userId) &&
+                       (
+                         (
+                           !isSuperAdmin() &&
+                           !isReservedUsername(incoming().usernameLower) &&
+                           isRegistrationOpen() &&
+                           incoming().role == 'MEMBER' &&
+                           incoming().status == 'PENDING' &&
+                           (!('reviewedAt' in incoming()) || incoming().reviewedAt == null) &&
+                           (!('reviewedByUid' in incoming()) || incoming().reviewedByUid == null)
+                         ) ||
+                         (
+                           isSuperAdmin() &&
+                           incoming().role == 'SUPER_ADMIN' &&
+                           incoming().status == 'APPROVED'
+                         )
+                       ) &&
+                       existsAfter(/databases/$(database)/documents/username_registry/$(incoming().usernameLower));
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().uid == existing().uid &&
+                       incoming().communityId == existing().communityId &&
+                       incoming().username == existing().username &&
+                       incoming().usernameLower == existing().usernameLower &&
+                       incoming().role == existing().role &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action A: Owner edits non-privileged profile/presence fields
+                         (
+                           request.auth.uid == userId &&
+                           incoming().status == existing().status &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'displayName', 'bio', 'photoUrl', 'online', 'lastSeenAt', 'updatedAt'
+                           ])
+                         ) ||
+                         // Action B: Rejected applicant submits a revised appeal back to PENDING
+                         (
+                           request.auth.uid == userId &&
+                           existing().role == 'MEMBER' &&
+                           existing().status == 'REJECTED' &&
+                           incoming().status == 'PENDING' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'displayName', 'bio', 'status', 'statusReason', 'updatedAt'
+                           ])
+                         ) ||
+                         // Action C: Single Super Admin changes member status
+                         (
+                           isSuperAdmin() &&
+                           existing().role == 'MEMBER' &&
+                           incoming().reviewedByUid == request.auth.uid &&
+                           isValidTimestamp(incoming().reviewedAt) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'status', 'statusReason', 'reviewedAt', 'reviewedByUid', 'updatedAt'
+                           ])
+                         )
+                       );
+
+      allow delete: if isValidId(userId) &&
+                       existing().role == 'MEMBER' &&
+                       (isSuperAdmin() || (isSignedIn() && request.auth.uid == userId));
+
+      // 3a. PII-ISOLATED PRIVATE ACCOUNT SUBCOLLECTION (never readable by other members)
+      match /private/{docId} {
+        allow get: if isSignedIn() && isValidId(userId) && docId == 'account' && (
+                      request.auth.uid == userId || isSuperAdmin()
+                    );
+        allow list: if isSignedIn() && (request.auth.uid == userId || isSuperAdmin());
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         docId == 'account' &&
+                         request.auth.uid == userId &&
+                         isValidPrivateAccount(incoming(), userId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         docId == 'account' &&
+                         request.auth.uid == userId &&
+                         isValidPrivateAccount(incoming(), userId) &&
+                         incoming().uid == existing().uid &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'email', 'authProvider', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() && isValidId(userId) && (
+                         request.auth.uid == userId || isSuperAdmin()
+                       );
+      }
+
+      // 3b. PRIVATE BLOCKED MEMBERS SUBCOLLECTION
+      match /blocked/{blockedUid} {
+        allow get, list: if isSignedIn() && isValidId(userId) && (
+                           request.auth.uid == userId || isSuperAdmin()
+                         );
+        allow create: if isApprovedMember() &&
+                         isValidId(userId) &&
+                         isValidId(blockedUid) &&
+                         request.auth.uid == userId &&
+                         blockedUid != userId &&
+                         isValidBlockRecord(incoming(), blockedUid);
+        allow update: if false;
+        allow delete: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(blockedUid) &&
+                         (request.auth.uid == userId || isSuperAdmin());
+      }
+
+      // 3c. PRIVATE FCM DEVICE TOKENS (Strictly owner-only for client SDK; read by Admin SDK in Cloud Functions)
+      match /fcm_tokens/{tokenId} {
+        allow get, list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create, update: if isSignedIn() &&
+                                 isValidId(userId) &&
+                                 isValidId(tokenId) &&
+                                 request.auth.uid == userId &&
+                                 isValidFcmToken(incoming());
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(tokenId) && (
+                           request.auth.uid == userId || isSuperAdmin()
+                         );
+      }
+    }
+
+    // =========================================================================
+    // 4. REAL-TIME DIRECT & GROUP CHATS (Approved Members Only)
+    // =========================================================================
+    match /chats/{chatId} {
+      allow get: if isApprovedMember() && isValidId(chatId) && (
+                    request.auth.uid in existing().participantUids || isSuperAdmin()
+                  );
+      allow list: if isApprovedMember() && (
+                     request.auth.uid in resource.data.participantUids || isSuperAdmin()
+                   );
+
+      allow create: if isApprovedMember() &&
+                       isValidId(chatId) &&
+                       isValidChat(incoming()) &&
+                       request.auth.uid in incoming().participantUids &&
+                       incoming().createdByUid == request.auth.uid &&
+                       (
+                         (
+                           incoming().type == 'DIRECT' &&
+                           incoming().participantUids.size() == 2 &&
+                           !isDirectChatBlocked(incoming())
+                         ) ||
+                         (
+                           incoming().type == 'GROUP' &&
+                           incoming().participantUids.size() >= 2 &&
+                           incoming().participantUids.size() <= 256 &&
+                           'groupName' in incoming() &&
+                           incoming().groupName != null &&
+                           incoming().groupAdminUid == request.auth.uid
+                         )
+                       );
+
+      allow update: if isApprovedMember() &&
+                       isValidId(chatId) &&
+                       isValidChat(incoming()) &&
+                       incoming().communityId == existing().communityId &&
+                       incoming().type == existing().type &&
+                       incoming().createdByUid == existing().createdByUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action A: Participant updates summary, unreadCounts, pin, archive
+                         (
+                           request.auth.uid in existing().participantUids &&
+                           incoming().participantUids == existing().participantUids &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'lastMessageText', 'lastMessageSenderUid', 'lastMessageSenderName',
+                             'lastMessageAt', 'lastMessageType',
+                             'unreadCounts', 'pinnedByUids', 'archivedByUids', 'updatedAt'
+                           ])
+                         ) ||
+                         // Action B: Group creator or Super Admin edits group info / members
+                         (
+                           existing().type == 'GROUP' &&
+                           (existing().groupAdminUid == request.auth.uid || isSuperAdmin()) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'groupName', 'groupDescription',
+                             'participantUids', 'participantInfo', 'unreadCounts', 'updatedAt'
+                           ])
+                         ) ||
+                         // Action C: Participant leaves a group
+                         (
+                           existing().type == 'GROUP' &&
+                           request.auth.uid in existing().participantUids &&
+                           !(request.auth.uid in incoming().participantUids) &&
+                           incoming().participantUids.size() == existing().participantUids.size() - 1 &&
+                           existing().participantUids.hasAll(incoming().participantUids) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'participantUids', 'updatedAt'
+                           ])
+                         )
+                       );
+
+      allow delete: if isSuperAdmin() || (
+                       isApprovedMember() &&
+                       existing().type == 'GROUP' &&
+                       existing().groupAdminUid == request.auth.uid
+                     );
+
+      // 4a. MESSAGES SUBCOLLECTION
+      match /messages/{messageId} {
+        allow get, list: if isApprovedMember() && isValidId(chatId) && (
+                           request.auth.uid in parentChat(chatId).participantUids || isSuperAdmin()
+                         );
+
+        allow create: if isApprovedMember() &&
+                         isValidId(chatId) &&
+                         isValidId(messageId) &&
+                         request.auth.uid in parentChat(chatId).participantUids &&
+                         !isDirectChatBlocked(parentChat(chatId)) &&
+                         isValidMessage(incoming(), chatId) &&
+                         incoming().senderUid == request.auth.uid &&
+                         incoming().edited == false &&
+                         incoming().deletedForEveryone == false &&
+                         (incoming().type != 'TEXT' || incoming().text.size() >= 1);
+
+        allow update: if isApprovedMember() &&
+                         isValidId(chatId) &&
+                         isValidId(messageId) &&
+                         isValidMessage(incoming(), chatId) &&
+                         incoming().chatId == existing().chatId &&
+                         incoming().communityId == existing().communityId &&
+                         incoming().senderUid == existing().senderUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           // Action A: Sender edits own non-deleted text message
+                           (
+                             existing().senderUid == request.auth.uid &&
+                             existing().deletedForEveryone == false &&
+                             existing().type == 'TEXT' &&
+                             incoming().text.size() >= 1 &&
+                             incoming().edited == true &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'text', 'edited', 'editedAt', 'updatedAt'
+                             ])
+                           ) ||
+                           // Action B: Sender or Super Admin deletes message for everyone
+                           (
+                             (existing().senderUid == request.auth.uid || isSuperAdmin()) &&
+                             incoming().deletedForEveryone == true &&
+                             incoming().text == '' &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'text', 'deletedForEveryone', 'updatedAt'
+                             ])
+                           ) ||
+                           // Action C: Participant records own delivery/read receipt
+                           (
+                             request.auth.uid in parentChat(chatId).participantUids &&
+                             incoming().deliveredToUids.hasAll(existing().deliveredToUids) &&
+                             incoming().readByUids.hasAll(existing().readByUids) &&
+                             incoming().deliveredToUids.removeAll(existing().deliveredToUids).hasOnly([request.auth.uid]) &&
+                             incoming().readByUids.removeAll(existing().readByUids).hasOnly([request.auth.uid]) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'deliveredToUids', 'readByUids'
+                             ])
+                           )
+                         );
+
+        allow delete: if isSuperAdmin();
+      }
+
+      // 4b. LIVE TYPING INDICATORS SUBCOLLECTION
+      match /typing/{typingUid} {
+        allow get, list: if isApprovedMember() &&
+                           isValidId(chatId) &&
+                           request.auth.uid in parentChat(chatId).participantUids;
+        allow create, update: if isApprovedMember() &&
+                                 isValidId(chatId) &&
+                                 request.auth.uid == typingUid &&
+                                 request.auth.uid in parentChat(chatId).participantUids &&
+                                 isValidTyping(incoming(), typingUid);
+        allow delete: if isSignedIn() && request.auth.uid == typingUid;
+      }
+    }
+
+    // =========================================================================
+    // 5. MEMBER REPORTS (Submitted by Approved Members, Moderated by Super Admin)
+    // =========================================================================
+    match /reports/{reportId} {
+      allow get, list: if isSuperAdmin();
+
+      allow create: if isApprovedMember() &&
+                       isValidId(reportId) &&
+                       isValidReport(incoming()) &&
+                       incoming().reporterUid == request.auth.uid &&
+                       incoming().targetUid != request.auth.uid &&
+                       incoming().status == 'OPEN';
+
+      allow update: if isSuperAdmin() &&
+                       isValidId(reportId) &&
+                       isValidReport(incoming()) &&
+                       incoming().reporterUid == existing().reporterUid &&
+                       incoming().targetUid == existing().targetUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'status', 'resolutionNote', 'reviewedByUid', 'reviewedAt', 'updatedAt'
+                       ]);
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 6. IMMUTABLE SUPER ADMIN ACTIVITY LOGS
+    // =========================================================================
+    match /admin_logs/{logId} {
+      allow get: if isSuperAdmin() && isValidId(logId);
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() && isValidId(logId) && isValidAdminLog(incoming());
+      allow update, delete: if false;
+    }
+  }
+}

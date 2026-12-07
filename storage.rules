@@ -1,0 +1,103 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // Global default deny — never expose private community media publicly.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        ('superAdmin' in request.auth.token && 'role' in request.auth.token &&
+          request.auth.token.superAdmin == true && request.auth.token.role == 'SUPER_ADMIN') ||
+        ('email' in request.auth.token && 'email_verified' in request.auth.token &&
+          request.auth.token.email == 'arifrakibexchangemarket@gmail.com' &&
+          request.auth.token.email_verified == true)
+      );
+    }
+
+    // Requires server-synced Custom Claim (`syncMemberStatusClaims` Cloud Function) or verified Super Admin.
+    // Note: Cross-service `firestore.get()` targets only `(default)` DB, so Custom Claims are the secure
+    // way to enforce `APPROVED` membership for a named Firestore database.
+    function isApprovedMember() {
+      return isSignedIn() && (
+        ('status' in request.auth.token && request.auth.token.status == 'APPROVED') ||
+        isSuperAdmin()
+      );
+    }
+
+    function isValidId(id) {
+      return id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidImage() {
+      return request.resource != null &&
+             request.resource.contentType != null &&
+             request.resource.contentType.matches('image/(jpeg|png|webp)') &&
+             request.resource.size > 0 &&
+             request.resource.size <= 5 * 1024 * 1024;
+    }
+
+    function isValidMediaOrDoc() {
+      return request.resource != null &&
+             request.resource.contentType != null &&
+             request.resource.size > 0 &&
+             request.resource.size <= 25 * 1024 * 1024 && (
+               request.resource.contentType.matches('image/(jpeg|png|webp|gif)') ||
+               request.resource.contentType.matches('video/(mp4|webm|quicktime|3gpp)') ||
+               request.resource.contentType.matches('audio/(mpeg|mp4|ogg|aac|wav|webm)') ||
+               request.resource.contentType in [
+                 'application/pdf',
+                 'application/zip',
+                 'application/msword',
+                 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                 'application/vnd.ms-excel',
+                 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                 'application/vnd.ms-powerpoint',
+                 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                 'text/plain',
+                 'text/csv'
+               ]
+             );
+    }
+
+    // Member profile avatars
+    match /communities/primary_private_community/avatars/{userId}/{fileName} {
+      allow read: if isApprovedMember() || (isSignedIn() && request.auth.uid == userId);
+      allow write: if isSignedIn() && request.auth.uid == userId && isValidImage();
+      allow delete: if isSuperAdmin() || (isSignedIn() && request.auth.uid == userId);
+    }
+
+    // Community branding logo (Super Admin write only)
+    match /communities/primary_private_community/branding/{fileName} {
+      allow read: if isSignedIn();
+      allow write, delete: if isSuperAdmin() && isValidImage();
+    }
+
+    // Private 1:1 & group chat attachments (images, videos, documents)
+    match /communities/primary_private_community/chats/{chatId}/{fileName} {
+      allow read: if isApprovedMember() && isValidId(chatId);
+      allow create: if isApprovedMember() &&
+                       isValidId(chatId) &&
+                       isValidMediaOrDoc() &&
+                       request.resource.metadata != null &&
+                       request.resource.metadata.senderUid == request.auth.uid &&
+                       request.resource.metadata.chatId == chatId;
+      allow update: if false;
+      allow delete: if isSuperAdmin() ||
+                       (isApprovedMember() && resource.metadata != null && resource.metadata.senderUid == request.auth.uid);
+    }
+
+    // 24-hour Status story media (Phase 4+)
+    match /communities/primary_private_community/statuses/{userId}/{fileName} {
+      allow read: if isApprovedMember();
+      allow write: if isApprovedMember() && request.auth.uid == userId && isValidMediaOrDoc();
+      allow delete: if isSuperAdmin() || (isSignedIn() && request.auth.uid == userId);
+    }
+  }
+}
